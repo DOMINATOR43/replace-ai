@@ -1,0 +1,113 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Motion transfer</title>
+<style>
+:root{color-scheme:light dark;--bg:#e9eeec;--card:#fff;--ink:#14231f;--key:#0b6e5f;--warn:#9a5b00}
+@media(prefers-color-scheme:dark){:root{--bg:#10201c;--card:#1a2e29;--ink:#e6f0ed;--key:#55c7b2;--warn:#f0b65a}}
+body{font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink);max-width:56rem;margin:auto;padding:1rem}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:1rem}
+section{background:var(--card);padding:1rem;border-radius:6px;margin-bottom:1rem}
+label{display:block;margin:.6rem 0}img,video{max-width:100%;max-height:22rem}
+select,textarea,input[type=text]{font:inherit;width:100%}
+button{font:inherit;padding:.6rem 1.2rem;background:var(--key);color:var(--card);border:0;border-radius:4px}
+.warn{color:var(--warn)}progress{width:100%}
+</style>
+<h1>Motion transfer</h1>
+<p>Your image supplies the character. Your video supplies only the movement.</p>
+<div class="two">
+<section><label>Character image (JPG or PNG)<input id="image" type="file" accept="image/jpeg,image/png"></label><img id="ip" alt="">
+<label>Extra angles of the same face (up to 3, recommended)<input id="refs" type="file" multiple accept="image/jpeg,image/png"></label></section>
+<section><label>Driving video (MP4 or MOV)<input id="video" type="file" accept="video/mp4,video/quicktime"></label><video id="vp" controls muted playsinline></video><p id="meta"></p></section>
+</div>
+<section>
+<label>Orientation<select id="orientation"><option value="video">Match video</option><option value="image">Match image</option></select></label><p id="mode"></p>
+<label>Aspect ratio<select id="ratio"><option>9:16</option><option>16:9</option><option>1:1</option></select></label>
+<label>If the image doesn’t fit<select id="fit"><option value="crop">Crop</option><option value="extend">Extend with blurred image edges</option></select></label>
+<label>Resolution<select id="resolution"><option>720p</option><option>1080p</option></select></label>
+<label>Environment (optional)<input type="text" id="prompt" placeholder="Sunlit living room, soft window light"></label>
+<label><input type="checkbox" id="camera"> Copy camera motion</label>
+<label><input type="checkbox" checked disabled> Bind face subject</label>
+<div id="warnings" class="warn" role="status"></div>
+<button id="go">Generate video</button>
+</section>
+<section><h2>History</h2><div id="history">No videos yet.</div></section>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/dist/face-api.js"></script>
+<script>
+const $=id=>document.getElementById(id), W={}, THRESH=0.5, scores={};
+const M='https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/model/';
+const ready=Promise.all(['ssdMobilenetv1','faceLandmark68Net','faceRecognitionNet'].map(n=>faceapi.nets[n].loadFromUri(M)));
+const faces=async el=>{await ready;return faceapi.detectAllFaces(el).withFaceLandmarks().withFaceDescriptors()};
+function warn(){
+  const d=+($('vp').dataset.d||0),max=$('orientation').value=='video'?30:10;
+  $('mode').textContent=max==30?'Follows the video’s facing direction. Best for large movement and spins. Up to 30 s per clip.':'Keeps the image’s facing direction. Best for talking and subtle motion. Up to 10 s per clip.';
+  const list=Object.values(W).filter(Boolean);
+  if(d>max)list.push(`This video will be generated in ${Math.ceil(d/max)} parts and joined. Seams may be visible.`);
+  if(max==10)list.push('The provider can’t bind the face in Match image mode. Use Match video for the strongest likeness.');
+  $('warnings').replaceChildren(...list.map(t=>Object.assign(document.createElement('p'),{textContent:t})));
+}
+function blurry(img,b){
+  const c=document.createElement('canvas');c.width=c.height=128;const x=c.getContext('2d');
+  x.drawImage(img,b.x,b.y,b.width,b.height,0,0,128,128);const p=x.getImageData(0,0,128,128).data,g=i=>p[i*4+1];
+  let s=0,q=0,n=0;for(let y=1;y<127;y++)for(let X=1;X<127;X++){const i=y*128+X,l=4*g(i)-g(i-1)-g(i+1)-g(i-128)-g(i+128);s+=l;q+=l*l;n++}
+  return q/n-(s/n)**2<60;
+}
+let imgRatio=0;
+$('image').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;$('ip').src=URL.createObjectURL(f);await $('ip').decode();
+  const r=await faces($('ip'));W.face=null;imgRatio=0;
+  if(!r.length)W.face='No face detected. Identity may drift and can’t be scored.';
+  else{const a=r[0],b=a.detection.box,L=a.landmarks,n=L.getNose()[3].x,l=L.getLeftEye()[0].x,rt=L.getRightEye()[3].x,issues=[];
+    imgRatio=b.height/$('ip').naturalHeight;
+    if(b.width<200)issues.push('small');if(blurry($('ip'),b))issues.push('blurry');
+    if(Math.abs((n-l)/(rt-l)-.5)>.18)issues.push('turned at an angle');if(a.detection.score<.85)issues.push('possibly covered');
+    if(issues.length)W.face=`The face looks ${issues.join(', ')}. Use a sharp, front-facing, uncovered photo.`}
+  warn();
+};
+const seek=(v,t)=>new Promise(r=>{v.onseeked=r;v.currentTime=t});
+$('video').onchange=async e=>{
+  const f=e.target.files[0],v=$('vp');if(!f)return;W.video=W.frame=null;v.src=URL.createObjectURL(f);
+  if(f.size>100e6)W.video='File is over 100 MB.';
+  const fd=new FormData();fd.append('video',f);const m=await(await fetch('/api/probe',{method:'POST',body:fd})).json();
+  if(m.error){W.video=m.error;return warn()}
+  v.dataset.d=m.duration;$('meta').textContent=`${m.duration.toFixed(2)} s, ${+m.fps.toFixed(3)} fps (output will match)`;
+  if(m.duration<3||m.duration>120)W.video='Video must be 3 to 120 seconds.';
+  let many=0,h=0;for(const t of[.1,.5,.9]){await seek(v,m.duration*t);const r=await faces(v);many=Math.max(many,r.length);if(r[0])h=r[0].detection.box.height/v.videoHeight}
+  if(many>1)W.frame='More than one person is visible. Use a video with one performer.';
+  else if(imgRatio>.3&&h&&h<.15)W.frame='Framing mismatch: close-up image, full-body video.';
+  v.currentTime=0;warn();
+};
+$('orientation').onchange=warn;warn();
+$('go').onclick=async()=>{
+  const fd=new FormData(),img=$('image').files[0],vid=$('video').files[0];
+  if(!img||!vid)return alert('Add a character image and a driving video.');
+  if($('orientation').value=='image'&&!confirm('Face binding is unavailable in Match image mode. Generate without it?'))return;
+  fd.append('image',img);fd.append('video',vid);[...$('refs').files].slice(0,3).forEach(f=>fd.append('refs',f));
+  for(const k of['orientation','ratio','fit','resolution','prompt'])fd.append(k,$(k).value);fd.append('camera',$('camera').checked);
+  $('go').disabled=true;const r=await(await fetch('/api/jobs',{method:'POST',body:fd})).json();$('go').disabled=false;
+  r.error?alert(r.error):poll();
+};
+const retry=async id=>{await fetch(`/api/jobs/${id}/retry`,{method:'POST'});poll()};
+async function score(j){
+  const src=await faceapi.fetchImage(j.source),ref=(await faces(src))[0];if(!ref)return null;
+  const v=document.createElement('video');v.muted=true;v.preload='auto';v.src=j.output;await new Promise(r=>v.onloadeddata=r);
+  let worst=1,seen=0;for(let i=0;i<8;i++){await seek(v,v.duration*(i+.5)/8);const f=(await faces(v))[0];if(f){seen++;worst=Math.min(worst,1-faceapi.euclideanDistance(ref.descriptor,f.descriptor))}}
+  return seen?worst:null;
+}
+const cards={};let timer;
+async function poll(){
+  clearTimeout(timer);const list=await(await fetch('/api/jobs')).json();
+  if(list.length&&!Object.keys(cards).length)$('history').textContent='';
+  for(const j of[...list].reverse()){
+    let c=cards[j.id];if(!c){c=cards[j.id]=document.createElement('article');$('history').prepend(c)}
+    const key=j.status+j.progress;if(c.dataset.k==key)continue;c.dataset.k=key;
+    c.innerHTML=`<p><b></b></p>`;const t=c.querySelector('b'),add=(tag,p)=>c.appendChild(Object.assign(document.createElement(tag),p));
+    t.textContent=new Date(j.created).toLocaleString();
+    if(j.status=='running'){add('p',{textContent:`${j.stage}. Estimated total about ${j.etaMin} min.`});add('progress',{max:100,value:j.progress})}
+    else if(j.status=='failed'){add('p',{className:'warn',textContent:'Generation failed: '+j.error});add('button',{textContent:'Retry',onclick:()=>retry(j.id)})}
+    else{add('video',{src:j.output,controls:true});const p=add('p',{textContent:'Checking face similarity…'});add('a',{href:j.output,download:'motion.mp4',textContent:'Download video'});
+      scores[j.id]??=score(j).catch(()=>null);scores[j.id].then(s=>{
+        p.textContent=s==null?'Face similarity couldn’t be measured. Check the video yourself.':`Lowest face similarity: ${Math.round(s*100)}%`;
+        if(s==null||s<THRESH){p.className='warn';if(s!=null)p.textContent+='. The face drifted.';add('button',{textContent:'Regenerate',onclick:()=>retry(j.id)})}})}
+  }
+  if(list.some(j=>j.status=='running'))timer=setTimeout(poll,4000);
+}
+poll();
+</script>
